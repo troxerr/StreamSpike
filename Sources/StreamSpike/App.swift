@@ -105,7 +105,7 @@ struct StreamSpikeApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if !Store.isOverridden { UNUserNotificationCenter.current().delegate = self }
+        if SpikeNotifier.available { UNUserNotificationCenter.current().delegate = self }
         // Started from a terminal, the process is not a foreground app yet.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()

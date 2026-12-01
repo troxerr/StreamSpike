@@ -25,6 +25,7 @@ struct ContentView: View {
         }
         .task {
             SeedData.insertIfRequested(into: model)
+            SpikeNotifier.demoIfRequested(model: model)
             SelfTest.runIfRequested(model: model)
             Snapshot.runIfRequested(model: model, openSettings: openSettings)
         }

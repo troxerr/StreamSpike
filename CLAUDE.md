@@ -16,6 +16,7 @@ said. It runs on this Mac only, with a local SwiftData database and no server.
   Live times count from `startedAt` (when monitoring began), so live links and exports carry no video time.
 - `SpikeDetector` buckets chat (`Accumulator` adds only new messages on a live run), computes a rolling Z-score on single and paired buckets against a baseline that caps earlier spikes, and merges neighbouring flagged buckets.
   Live YouTube chat runs inside `ReconnectingChatSource` and live Whisper restarts ffmpeg itself, so a dropped connection does not end a run.
+  Twitch chat (`WebSocketLoop`) reconnects after a close and after 6 minutes of silence. Twitch chat never ends by itself, so a Twitch run completes when live Whisper reports "The stream ended".
   `TranscriptPairing` attaches the T-30 s to T+15 s transcript window.
 - Live spike notifications: `SpikeAnnouncer` (Kit) picks a settled spike at most once per 45 s; `SpikeNotifier.swift` rings it and a click opens it.
   Off in test and snapshot runs (`APP_STORE` set), where `SpikeNotifier.posted` only counts.
@@ -29,6 +30,7 @@ said. It runs on this Mac only, with a local SwiftData database and no server.
   `APP_SNAPSHOT_NO_MODEL=1 tools/snap.sh` shows the screens with the model missing.
 - Tool paths and detection settings: `AppSettings`, edited in Settings (Command-Comma).
 - `SELFTEST_ONLINE=<vod link> tools/selftest.sh` also runs the real installed tools on the start of one VOD.
+- `SELFTEST_TWITCH_END=1` also checks that a Twitch run finishes when the audio stops (needs the network for the chat socket).
 
 ## Layout
 

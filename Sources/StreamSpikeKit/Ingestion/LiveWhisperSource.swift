@@ -11,6 +11,8 @@ public struct LiveWhisperTranscriptSource: TranscriptSource {
     public var url: String
     public var startedAt: Date
     public var chunkSeconds = 20
+    /// Seconds to wait after a run that produced nothing, times the number of such runs in a row.
+    public var retryDelay = 5.0
     public var name: String { "Whisper (live)" }
 
     public init(ytDlp: String, ffmpeg: String, whisperCLI: String, model: String, url: String, startedAt: Date = Date()) {
@@ -24,6 +26,8 @@ public struct LiveWhisperTranscriptSource: TranscriptSource {
 
     /// Ready chunks beyond this many are dropped, oldest first, so a slow Whisper never falls hopelessly behind.
     static let backlogLimit = 6
+    /// The last status of a run that ended because the audio stopped coming.
+    public static let streamEnded = "The stream ended"
 
     public func stream() -> AsyncThrowingStream<IngestEvent<TranscriptSegment>, Error> {
         let source = self
@@ -48,10 +52,10 @@ public struct LiveWhisperTranscriptSource: TranscriptSource {
                     failedRuns += 1
                 }
                 if failedRuns >= 3 {
-                    continuation.yield(.status("The stream ended"))
+                    continuation.yield(.status(Self.streamEnded))
                     return
                 }
-                try await Task.sleep(for: .seconds(Double(max(1, failedRuns)) * 5))
+                try await Task.sleep(for: .seconds(Double(max(1, failedRuns)) * retryDelay))
             }
         }
     }

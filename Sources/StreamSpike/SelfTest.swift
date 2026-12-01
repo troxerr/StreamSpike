@@ -32,6 +32,7 @@ enum SelfTest {
             await fakeToolPipeline(model)
             await cancelCheck(model)
             await liveMonitor(model)
+            if ProcessInfo.processInfo.environment["SELFTEST_TWITCH_END"] == "1" { await twitchEndCheck(model) }
             if let url = ProcessInfo.processInfo.environment["SELFTEST_ONLINE"], !url.isEmpty {
                 await online(model, url: url)
             }
@@ -374,6 +375,51 @@ enum SelfTest {
             _ = await wait { fresh.status != .running }
             model.remove(fresh)
         }
+        model.remove(session)
+        for dependency in Dependency.allCases { settings.setPath(saved[dependency.rawValue] ?? "", for: dependency) }
+    }
+
+    /// SELFTEST_TWITCH_END=1: a Twitch run must finish by itself when the audio stops, although Twitch chat stays connected.
+    /// Needs the network for the chat socket. The audio tools are fakes that find no audio, like a stream that has ended.
+    private static func twitchEndCheck(_ model: AppModel) async {
+        let folder = URL(fileURLWithPath: "/tmp/StreamSpike-selftest-ended")
+        try? FileManager.default.removeItem(at: folder)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func script(_ name: String, _ body: String) -> String {
+            let url = folder.appendingPathComponent(name)
+            try? ("#!/bin/sh\n" + body).write(to: url, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url.path
+        }
+        let ytDlp = script("yt-dlp", """
+        case "$*" in
+          *" -g "*) echo "http://fake.local/audio.m3u8"; exit 0;;
+        esac
+        echo '{"title":"Ended Stream","channel":"twitchdev","is_live":true}'
+        """)
+        let ffmpeg = script("ffmpeg", "exit 0")
+        let whisper = script("whisper-cli", "exit 0")
+        let modelFile = folder.appendingPathComponent("model.en.bin")
+        try? Data("x".utf8).write(to: modelFile)
+        let settings = model.settings
+        let saved = settings.overrides
+        settings.setPath(ytDlp, for: .ytDlp)
+        settings.setPath(ffmpeg, for: .ffmpeg)
+        settings.setPath(whisper, for: .whisperCLI)
+        settings.setPath(modelFile.path, for: .whisperModel)
+        print("TWITCH END waiting for the run to notice the audio stopped (about 30 s)")
+        let started = Date()
+        guard let session = model.addStream("https://www.twitch.tv/twitchdev", mode: .live, limitMinutes: 0) else {
+            check("twitch end: link accepted", false)
+            return
+        }
+        model.selection = nil
+        let finished = await wait(seconds: 90) { session.status != .running }
+        let took = Int(Date().timeIntervalSince(started))
+        check("a Twitch run finishes by itself when the audio stops", finished, "still \(session.status) after \(took) s")
+        check("it finishes as complete, not stopped or failed", session.status == .complete && session.statusDetail == "The stream ended.",
+              "\(session.status): \(session.statusDetail)")
+        if !finished { model.cancel(session); _ = await wait { session.status != .running } }
         model.remove(session)
         for dependency in Dependency.allCases { settings.setPath(saved[dependency.rawValue] ?? "", for: dependency) }
     }

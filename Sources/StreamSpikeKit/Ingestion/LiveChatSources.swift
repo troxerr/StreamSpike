@@ -8,8 +8,13 @@ import Foundation
 /// Keeps a WebSocket open: connects, greets, hands every text message to `handle`, and reconnects with a
 /// growing delay when the connection drops. Ends only when the task is cancelled.
 enum WebSocketLoop {
+    /// Twitch pings every few minutes, so a socket that says nothing for this long is dead, not quiet.
+    static let defaultIdleTimeout: Double = 360
+
     static func run(
         url: URL,
+        idleTimeout: Double = defaultIdleTimeout,
+        reconnectDelay: @escaping @Sendable (Int) -> Double = { min(30, Double($0) * 2) },
         status: @escaping @Sendable (String) -> Void,
         greeting: @escaping @Sendable (URLSessionWebSocketTask) async throws -> Void,
         handle: @escaping @Sendable (String, URLSessionWebSocketTask) async throws -> Void
@@ -22,7 +27,7 @@ enum WebSocketLoop {
                 try await withTaskCancellationHandler {
                     try await greeting(task)
                     while true {
-                        let message = try await task.receive()
+                        let message = try await receive(from: task, within: idleTimeout)
                         failures = 0
                         switch message {
                         case .string(let text): try await handle(text, task)
@@ -42,10 +47,28 @@ enum WebSocketLoop {
                 try Task.checkCancellation()
                 failures += 1
                 status("Connection lost, reconnecting")
-                try await Task.sleep(for: .seconds(min(30, Double(failures) * 2)))
+                try await Task.sleep(for: .seconds(reconnectDelay(failures)))
             }
         }
         throw CancellationError()
+    }
+
+    struct IdleTimeout: Error {}
+
+    /// The next message, or `IdleTimeout` when nothing arrives in time. A connection that dropped without
+    /// telling anyone (Wi-Fi changed, laptop slept) never fails by itself, so silence has to count as a drop.
+    private static func receive(from task: URLSessionWebSocketTask, within seconds: Double) async throws -> URLSessionWebSocketTask.Message {
+        try await withThrowingTaskGroup(of: URLSessionWebSocketTask.Message.self) { group in
+            group.addTask { try await task.receive() }
+            group.addTask {
+                try await Task.sleep(for: .seconds(seconds))
+                // receive() cannot be cancelled by the group, so close the socket to make it return.
+                task.cancel(with: .goingAway, reason: nil)
+                throw IdleTimeout()
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
     }
 }
 

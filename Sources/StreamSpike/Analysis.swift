@@ -113,6 +113,7 @@ extension AppModel {
         let limit: Double? = session.limitSeconds > 0 ? session.limitSeconds : nil
         var failure: String?
         var cancelled = false
+        var streamEnded = false
 
         guard let stream = session.stream else {
             await finish(session, runtime, failure: "The saved link can no longer be read.", cancelled: false, live: false)
@@ -170,22 +171,31 @@ extension AppModel {
 
             let chatTask = Task { try await self.consumeChat(plan.chat, runtime, knownDuration: knownDuration) }
             let transcriptTask = Task { await self.consumeTranscript(plan.transcript, runtime) }
+            // Twitch chat stays connected after the stream ends, so the audio ending is the only sign that it did.
+            // YouTube chat ends on its own, so its run needs no help.
+            let watchesForEnd = isLive && session.platform == .twitch
+            let endWatcher = Task {
+                guard watchesForEnd, await transcriptTask.value else { return }
+                streamEnded = true
+                chatTask.cancel()
+            }
+            defer { endWatcher.cancel() }
             try await withTaskCancellationHandler {
                 do {
                     try await chatTask.value
                 } catch {
                     // Without chat there is nothing to chart, so the transcript is not worth waiting for.
                     transcriptTask.cancel()
-                    await transcriptTask.value
+                    _ = await transcriptTask.value
                     throw error
                 }
-                await transcriptTask.value
+                _ = await transcriptTask.value
             } onCancel: {
                 chatTask.cancel()
                 transcriptTask.cancel()
             }
         } catch is CancellationError {
-            cancelled = true
+            cancelled = !streamEnded
         } catch {
             if Task.isCancelled { cancelled = true } else { failure = error.localizedDescription }
         }
@@ -223,11 +233,15 @@ extension AppModel {
     }
 
     /// A transcript that cannot be found is a warning, not a failure: the chart and spikes still work.
-    private func consumeTranscript(_ source: any TranscriptSource, _ runtime: SessionRuntime) async {
+    /// Returns true when a live source finished because the stream ended, not because it failed or was stopped.
+    @discardableResult
+    private func consumeTranscript(_ source: any TranscriptSource, _ runtime: SessionRuntime) async -> Bool {
+        var sawEnd = false
         do {
             for try await event in source.stream() {
                 switch event {
                 case .status(let text):
+                    if text == LiveWhisperTranscriptSource.streamEnded { sawEnd = true }
                     runtime.transcriptStatus = text
                     if text.hasPrefix("Transcript: ") { runtime.transcriptSource = String(text.dropFirst("Transcript: ".count)) }
                 case .progress(let value): runtime.transcriptFraction = value
@@ -236,11 +250,13 @@ extension AppModel {
             }
             runtime.transcriptFraction = 1
             runtime.transcriptStatus = "\(runtime.transcript.count.formatted()) segments"
+            return sawEnd
         } catch is CancellationError {
-            return
+            return false
         } catch {
             runtime.transcriptStatus = "No transcript"
             runtime.warnings.append(error.localizedDescription)
+            return false
         }
     }
 

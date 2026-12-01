@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import StreamSpikeKit
 
@@ -612,4 +613,206 @@ final class Seen: @unchecked Sendable {
     private var all: [Double] = []
     func add(_ value: Double) { lock.withLock { all.append(value) } }
     var values: [Double] { lock.withLock { all } }
+}
+
+// MARK: - Live connections
+
+/// A WebSocket server on this Mac that behaves as each test scripts: the nth connection gets the nth script.
+final class LocalSocketServer: @unchecked Sendable {
+    enum Script { case sendThenClose(String), sendThenGoQuiet(String), sendThenStayOpen(String) }
+
+    private let listener: NWListener
+    private let lock = NSLock()
+    private var scripts: [Script]
+    private var held: [NWConnection] = []
+    private(set) var connections = 0
+
+    init(scripts: [Script]) throws {
+        self.scripts = scripts
+        let parameters = NWParameters.tcp
+        parameters.defaultProtocolStack.applicationProtocols.insert(NWProtocolWebSocket.Options(), at: 0)
+        listener = try NWListener(using: parameters, on: .any)
+    }
+
+    /// Starts listening and returns the ws:// address.
+    func start() async throws -> URL {
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        return try await withCheckedThrowingContinuation { continuation in
+            let once = Once()
+            listener.stateUpdateHandler = { [listener] state in
+                switch state {
+                case .ready:
+                    if once.first() { continuation.resume(returning: URL(string: "ws://127.0.0.1:\(listener.port!.rawValue)")!) }
+                case .failed(let error):
+                    if once.first() { continuation.resume(throwing: error) }
+                default: break
+                }
+            }
+            listener.start(queue: .global())
+        }
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.withLock { held.forEach { $0.cancel() } }
+    }
+
+    private func accept(_ connection: NWConnection) {
+        let script: Script? = lock.withLock {
+            connections += 1
+            held.append(connection)
+            return scripts.isEmpty ? nil : scripts.removeFirst()
+        }
+        connection.start(queue: .global())
+        guard let script else { return }
+        func send(_ text: String, then: @escaping @Sendable () -> Void) {
+            let context = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+            connection.send(content: Data(text.utf8), contentContext: context, isComplete: true, completion: .contentProcessed { _ in then() })
+        }
+        switch script {
+        case .sendThenClose(let text): send(text) { connection.cancel() }
+        case .sendThenGoQuiet(let text): send(text) {}
+        case .sendThenStayOpen(let text): send(text) {}
+        }
+    }
+}
+
+final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = false
+    /// True the first time only.
+    func first() -> Bool { lock.withLock { defer { used = true }; return !used } }
+}
+
+final class Collected: @unchecked Sendable {
+    private let lock = NSLock()
+    private var all: [String] = []
+    func add(_ text: String) { lock.withLock { all.append(text) } }
+    var values: [String] { lock.withLock { all } }
+}
+
+@Suite("Live connections")
+struct LiveConnectionTests {
+    func waitFor(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return condition()
+    }
+
+    @Test func aSocketThatClosesIsOpenedAgain() async throws {
+        let server = try LocalSocketServer(scripts: [.sendThenClose("one"), .sendThenClose("two"), .sendThenStayOpen("three")])
+        defer { server.stop() }
+        let url = try await server.start()
+        let got = Collected()
+        let task = Task {
+            try await WebSocketLoop.run(url: url, reconnectDelay: { _ in 0.05 }, status: { _ in },
+                                        greeting: { _ in }, handle: { text, _ in got.add(text) })
+        }
+        let arrived = await waitFor(10) { got.values.count >= 3 }
+        task.cancel()
+        #expect(arrived)
+        #expect(got.values == ["one", "two", "three"])
+        #expect(server.connections >= 3)
+    }
+
+    @Test func aSocketThatGoesSilentIsOpenedAgain() async throws {
+        // The first connection says hello and then never speaks, like a link that died without closing.
+        let server = try LocalSocketServer(scripts: [.sendThenGoQuiet("before"), .sendThenStayOpen("after")])
+        defer { server.stop() }
+        let url = try await server.start()
+        let got = Collected()
+        let statuses = Collected()
+        let task = Task {
+            try await WebSocketLoop.run(url: url, idleTimeout: 0.6, reconnectDelay: { _ in 0.05 }, status: { statuses.add($0) },
+                                        greeting: { _ in }, handle: { text, _ in got.add(text) })
+        }
+        let arrived = await waitFor(10) { got.values.count >= 2 }
+        task.cancel()
+        #expect(arrived)
+        #expect(got.values == ["before", "after"])
+        #expect(statuses.values.contains("Connection lost, reconnecting"))
+    }
+
+    @Test func cancellingStopsTheLoop() async throws {
+        let server = try LocalSocketServer(scripts: [.sendThenStayOpen("hello")])
+        defer { server.stop() }
+        let url = try await server.start()
+        let got = Collected()
+        let task = Task {
+            try await WebSocketLoop.run(url: url, status: { _ in }, greeting: { _ in }, handle: { text, _ in got.add(text) })
+        }
+        #expect(await waitFor(5) { !got.values.isEmpty })
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+}
+
+@Suite("Live Whisper ends with the stream")
+struct LiveWhisperEndTests {
+    /// Fake tools: yt-dlp finds an audio URL, ffmpeg cuts two chunks the first time and nothing after,
+    /// and whisper-cli hears one line. That is what a stream that has just ended looks like.
+    func tools() throws -> (dir: URL, ytDlp: String, ffmpeg: String, whisper: String, model: String) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("livewhisper-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func script(_ name: String, _ body: String) throws -> String {
+            let url = dir.appendingPathComponent(name)
+            try ("#!/bin/sh\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url.path
+        }
+        let marker = dir.appendingPathComponent("ran-once").path
+        let model = dir.appendingPathComponent("model.bin")
+        try Data("x".utf8).write(to: model)
+        return (dir,
+                try script("yt-dlp", "echo http://example.invalid/audio"),
+                try script("ffmpeg", """
+                for last; do :; done
+                folder=$(dirname "$last")
+                if [ ! -e "\(marker)" ]; then
+                  touch "\(marker)"
+                  echo audio > "$folder/chunk_00000.wav"
+                  echo audio > "$folder/chunk_00001.wav"
+                fi
+                exit 0
+                """),
+                try script("whisper-cli", "echo '[00:00:00.000 --> 00:00:02.000]   hello there'"),
+                model.path)
+    }
+
+    @Test func endsWhenTheAudioStopsComing() async throws {
+        let fake = try tools()
+        defer { try? FileManager.default.removeItem(at: fake.dir) }
+        var source = LiveWhisperTranscriptSource(ytDlp: fake.ytDlp, ffmpeg: fake.ffmpeg, whisperCLI: fake.whisper, model: fake.model,
+                                                 url: "https://example.com/live", startedAt: Date())
+        source.retryDelay = 0.05
+        var statuses: [String] = []
+        var segments = 0
+        let started = Date()
+        for try await event in source.stream() {
+            switch event {
+            case .status(let text): statuses.append(text)
+            case .items(let batch): segments += batch.count
+            case .progress: break
+            }
+        }
+        #expect(segments == 2)
+        #expect(statuses.last == "The stream ended")
+        #expect(Date().timeIntervalSince(started) < 20)
+    }
+
+    @Test func aStreamThatNeverStartedFailsAtOnce() async throws {
+        let fake = try tools()
+        defer { try? FileManager.default.removeItem(at: fake.dir) }
+        // yt-dlp finds nothing: the stream is offline.
+        try "#!/bin/sh\nexit 1\n".write(toFile: fake.ytDlp, atomically: true, encoding: .utf8)
+        var source = LiveWhisperTranscriptSource(ytDlp: fake.ytDlp, ffmpeg: fake.ffmpeg, whisperCLI: fake.whisper, model: fake.model,
+                                                 url: "https://example.com/live", startedAt: Date())
+        source.retryDelay = 0.05
+        await #expect(throws: ToolError.self) {
+            for try await _ in source.stream() {}
+        }
+    }
 }
